@@ -1,0 +1,26 @@
+# ---- 凭据（绝不入库）----
+work/
+*.env
+arena.env
+credentials*.yaml
+.credentials*
+
+# ---- 构建产物 ----
+dist/
+*.tar.gz
+*.tgz
+*.sha256
+logs/
+
+# ---- 本地/临时 ----
+incoming/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.tmp
+*.log
+.DS_Store
+
+# ---- 依赖 ----
+node_modules/
