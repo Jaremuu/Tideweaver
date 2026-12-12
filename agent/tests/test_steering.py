@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""新能力自测：中途插话（msg）+ 模型档位（tier）+ 租约冲突。
+
+跑法： python3 agent/tests/test_steering.py
+（不需要网络、不需要 token、不需要 pi；用假 agent 记录它收到的 prompt）
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+AGENT = HERE.parent
+WORKER = AGENT / "commander" / "worker.py"
+
+FAKE = '''import os, sys, time
+prompt = sys.argv[-1] if len(sys.argv) > 1 else ""
+with open(os.environ["PROMPT_LOG"], "a", encoding="utf-8") as fh:
+    fh.write("===ROUND===\\n" + prompt + "\\n")
+time.sleep(float(os.environ.get("FAKE_SLEEP", "4")))
+'''
+
+
+def run(args: list[str], ws: Path, extra: dict | None = None, timeout: int = 60):
+    env = {**os.environ, "ARENA_WORKSPACE": str(ws), "MAX_MEM_PCT": "99", "MAX_LOAD": "99", **(extra or {})}
+    p = subprocess.run([sys.executable, str(WORKER), *args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace", env=env, timeout=timeout)
+    out = (p.stdout or "").strip()
+    try:
+        return p.returncode, json.loads(out.splitlines()[-1]) if out else {}
+    except Exception:  # noqa: BLE001
+        return p.returncode, out[-400:]
+
+
+def main() -> int:
+    fails: list[str] = []
+
+    def check(name: str, cond: bool, detail="") -> None:
+        print(("PASS  " if cond else "FAIL  ") + name + (f"  [{detail}]" if detail and not cond else ""))
+        if not cond:
+            fails.append(name)
+
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        ws = Path(tmp)
+        fake = ws / "fake_agent.py"
+        fake.write_text(FAKE, encoding="utf-8")
+        log = ws / "prompts.log"
+        base = {"AGENT_CMD": f'"{sys.executable}" "{fake}"', "MAX_WORKERS": "4",
+                "PROMPT_LOG": str(log), "FAKE_SLEEP": "6", "SMART_MAX_CONCURRENT": "1",
+                "SMART_MAX_SPAWNS": "3"}
+
+        # ---------- 1. 中途插话 ----------
+        code, out = run(["spawn", "--name", "w1", "--challenge", "uc-1", "--budget", "60"], ws, base)
+        check("spawn 成功", code == 0 and out.get("ok") is True, str(out))
+        time.sleep(1.0)  # 让第一轮真的跑起来
+
+        code, out = run(["msg", "w1", "换成源码审计角度，别再打黑盒"], ws, base)
+        check("msg 写入收件箱", code == 0 and out.get("ok"), str(out))
+        check("msg 打断了当前轮", out.get("interrupted") is True, str(out))
+        time.sleep(1.5)  # 等 runner 开下一轮
+
+        text = log.read_text(encoding="utf-8") if log.exists() else ""
+        rounds = text.count("===ROUND===")
+        check("插话触发了第二轮", rounds >= 2, f"rounds={rounds}")
+        second = text.split("===ROUND===")[-1]
+        check("第二轮 prompt 里带着插话原文", "源码审计角度" in second, second[:200])
+        check("第二轮 prompt 保留了任务书", "uc-1" in second, second[:200])
+
+        code, out = run(["board"], ws, base)
+        check("board 显示未读插话被消费", "w1" in str(out), str(out)[:200])
+
+        # seq 对账：两条插话必须拿到 1、2；消费后 status.last_seq 跟上，pending 归零
+        code, out = run(["msg", "w1", "第二条插话"], ws, base)
+        check("msg 返回单调 seq", out.get("seq") == 2, str(out))
+        inbox = [json.loads(l) for l in (ws / "runs" / "w1" / "inbox.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+        check("inbox 每行都有 seq", [m.get("seq") for m in inbox] == [1, 2], str(inbox))
+        time.sleep(1.5)
+        st1 = json.loads((ws / "runs" / "w1" / "status.json").read_text(encoding="utf-8"))
+        check("runner 把 last_seq 落盘", st1.get("last_seq") == 2, str({k: st1.get(k) for k in ("round", "last_seq")}))
+        text2 = log.read_text(encoding="utf-8")
+        check("第三轮带上了第二条插话", "第二条插话" in text2.split("===ROUND===")[-1], text2[-200:])
+        run(["kill", "w1"], ws, base)
+
+        # ---------- 2. 档位闸门与记账 ----------
+        code, out = run(["spawn", "--name", "s1", "--challenge", "uc-2", "--budget", "30", "--tier", "smart"], ws, base)
+        check("smart 档第一个能开", code == 0 and out.get("tier") == "smart", str(out))
+        check("smart 档解析出模型", bool(out.get("model")), str(out))
+        code, out = run(["spawn", "--name", "s2", "--challenge", "uc-3", "--budget", "30", "--tier", "smart"], ws, base)
+        check("smart 并发满 → exit 3", code == 3, f"code={code} {out}")
+        code, out = run(["spawn", "--name", "f1", "--challenge", "uc-4", "--budget", "30"], ws, base)
+        check("flash 档不占 smart 配额", code == 0 and out.get("tier") == "flash", str(out))
+
+        code, out = run(["board", "--json"], ws, base)
+        tiers = (out or {}).get("tiers") or {}
+        check("board 报 smart 在跑数与配额", tiers.get("smart_live") == 1 and tiers.get("smart_spawned") == 1, str(tiers))
+
+        # ---------- 3. 租约冲突 ----------
+        code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30"], ws, base)
+        check("同题被占 → 拒绝（exit 3）", code == 3 and "持有" in str(out), f"code={code} {out}")
+        code, out = run(["spawn", "--name", "w2", "--challenge", "uc-2", "--budget", "30", "--force"], ws, base)
+        check("--force 可抢", code == 0, str(out))
+
+        for name in ("s1", "f1", "w2"):
+            run(["kill", name], ws, base)
+        code, out = run(["list"], ws, base)
+        check("list 带档位字段", all("tier" in w for w in out.get("workers", [])), str(out)[:200])
+
+    print()
+    if fails:
+        print(f"FAILED: {len(fails)} -> {fails}")
+        return 1
+    print("ALL PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

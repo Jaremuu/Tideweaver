@@ -1,0 +1,8 @@
+# 构建上下文里不需要进镜像的东西
+__pycache__/
+*.pyc
+*.pyo
+*.log
+.pytest_cache/
+tests/
+*.tmp
