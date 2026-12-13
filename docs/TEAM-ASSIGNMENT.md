@@ -8,10 +8,12 @@
 | 座位 | 人 | 独占文件（别人不许改） | 当前任务 | 验收命令 |
 |---|---|---|---|---|
 | **S1 架构/集成** | 队长（你） | `contracts/*`、`ops/build.sh`、`agent/Dockerfile`、`docs/*` | 集成、镜像、上传、报名、开赛 runbook | `bash ops/build.sh` + 三套测试 + `contracts_check.py` |
-| **S2 知识/事实** | 最懂安全的人 | `agent/toolbox/*`、`agent/system-prompt.md`、`agent/skills/arena/SKILL.md` | 工具手册版本同步、环境卡维护、**不写打法** | `python3 agent/tests/test_toolbox.py` |
+| **S2 知识/事实** | 最懂安全的人 | `agent/toolbox/*`、`agent/system-prompt.md`、`agent/skills/arena/SKILL.md` | 工具手册版本同步、环境卡维护、Dockerfile 工具安装段（patch）、**不写打法** | `python3 agent/tests/test_toolbox.py` |
 | **S3 工具层** | 最能写代码的人 | `agent/skills/arena/scripts/solver.py`、`arena.py` | 401 自动重换 token、429 退避、附件/提交幂等 | `python3 agent/tests/test_solver.py` |
 | **S4 编排/看护** | 系统/后端背景 | `agent/commander/worker.py`、`worker_runner.py`、`watchdog.py`、`metrics.py` | 租约续期+抢占留痕、收口（summary/finish）、四指标 | `test_commander.py` + `test_steering.py` + `contracts_check.py` |
 | **S5 评测/镜像 Ops** | 最细致的人 | `harness/*`、`agent/tests/*`、`Makefile`、CI | 假平台、回放、`make test`、镜像回归、赛时记录 | `make test` + `python3 harness/fake_sidecar.py --selftest` |
+
+> **Dockerfile 工具安装段例外**：S2 可提 patch（工具清单/版本/验收命令），S1 review/合并，并负责构建、体积、上传；其余构建逻辑仍归 S1。
 
 > **我（AI 领队）不是第六个人**：我做 Phase 0（已完成）、集成回归、镜像构建、真平台验证（M 项）、以及任何"跨层"的活。人负责写，我负责把关和跑真机。
 

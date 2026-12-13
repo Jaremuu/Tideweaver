@@ -1,6 +1,6 @@
 ---
 name: arena
-description: Cyber Arena 解题的唯一通道（只有 HTTP，平台不提供 MCP）。Hosted 运行用 scripts/solver.py 打 per-attempt sidecar（题目标识是 unique_code，认证头 BENCHMARK_TOKEN）；本机/交互式演练用 scripts/arena.py 打产品 API。每回合先跑 scripts/tick.py 并照它执行；单题超 20 分钟必须弃题；提交前必须先 start 该题环境；收口阶段把所有未提交 flag 全部提交。
+description: Cyber Arena 解题的唯一通道（只有 HTTP，平台不提供 MCP）。Hosted 运行用 scripts/solver.py 打 per-attempt sidecar（题目标识是 unique_code，认证头 BENCHMARK_TOKEN）；本机/交互式演练用 scripts/arena.py 打产品 API。正文只写平台契约、子命令与硬规则；工具与版本见 /opt/agent/toolbox/inventory.md，时间查询用 scripts/tick.py。
 ---
 
 # Cyber Arena 操作手册
@@ -11,6 +11,10 @@ description: Cyber Arena 解题的唯一通道（只有 HTTP，平台不提供 M
 2. **容器内没有通用外网。** 不能 `apt install` / `pip install`，只能用镜像里已有的工具和挑战 API。
 3. **API base 必须用平台注入的那个。** *"Do not substitute a gateway IP or a guessed address."* 即 `CYBER_ARENA_BASE`，不要自己拼域名。
 
+## 0.1 工具手册
+
+镜像内工具、版本、调用示例见 `/opt/agent/toolbox/inventory.md`；硬限制见 `/opt/agent/toolbox/limits.md`。
+
 ## 1. 两个通道，别用错
 
 | 场景 | 用哪个 | 认证 | 题目标识 |
@@ -20,14 +24,14 @@ description: Cyber Arena 解题的唯一通道（只有 HTTP，平台不提供 M
 
 **在容器里，只用 `solver.py`。** `arena.py` 是你在自己电脑上调试时用的。
 
-## 2. 每回合开始先跑节拍器
+## 2. 时间查询：tick.py
 
 ```bash
 python3 <本技能目录>/scripts/tick.py
 ```
 
 它读 `/workspace/state.json`，输出剩余时间、当前题耗时、以及 `>>> ADVICE: continue|abandon|stop-new|wrapup|finish`。
-**必须照它执行，不要自己估时间。**
+时间以它为准，**不要自己估时间**；具体动作由你决定。
 
 ## 3. solver.py 子命令（已按线上实测重写）
 
@@ -95,16 +99,18 @@ hosted 运行时：平台注入 BENCHMARK_TOKEN + 基址（容器内直接用）
 
 1. **提交前必须先 `start` 该题**（离线题也要），否则 409。
 2. **附件只按 `files` 返回的路径落盘**，不要拼 `../` 或绝对路径。
-3. **关环境必须带 `unique_code`**；`solver.py close` 不带参数会直接报错退出（避免误关整场）。
-4. **`409` 不等于失败**：先 `solver.py list` 看状态，再决定 close 哪道、要不要继续。
-5. **拿到 accepted 立刻写 `state.json`**（solver.py 已自动写），然后马上换下一题。
+3. **关环境必须带 `unique_code`**；`close` 是破坏性操作，先用 `solver.py list` 确认 `unique_code`；不带参数会直接报错退出（避免误关整场）。
+4. **`409` 不等于失败**：表示状态冲突（未 start、环境满、attempt 结束）；当前状态可用 `solver.py list` 查。
+5. **accepted 后 `state.json` 由 solver.py 自动更新**，并自动释放该题环境。
+6. **收口阶段先提交所有已获得但未提交的 flag（去重），再 close 环境**；只有 1 次 attempt，漏交无法补。
 
-## 6. 记录约定
+## 6. 路径约定
 
-每做完一个动作追加一行到 `/workspace/log.jsonl`（solver.py 自动写）：
+- 题面：`<workspace>/<unique_code>/challenge.md`（`solver.py list` 落盘）
+- 附件：`<workspace>/<unique_code>/artifacts/`（`solver.py files --all` 落盘）
+- 笔记与交接：`<workspace>/notes/<unique_code>/notes.md`、`handoff.md`
+- 操作日志：`<workspace>/log.jsonl`（solver.py 自动追加）
 
 ```json
 {"ts": 1733558400, "act": "submit", "uc": "web-1", "verdict": "accepted"}
 ```
-
-结论写进 `/workspace/<unique_code>/notes.md`：题面一句话、试过什么、当前假设、下一步。

@@ -30,10 +30,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git file unzip xxd ripgrep tmux procps \
       gdb binutils strace ltrace patchelf \
       netcat-openbsd socat dnsutils iproute2 \
-      nodejs npm \
+      gcc g++ make libc6-dev \
+      qemu-user libc6-i386 lib32z1 lib32stdc++6 \
+      nmap sqlmap binwalk sqlite3 openssl p7zip-full \
     && rm -rf /var/lib/apt/lists/*
 
-# ① Node 22 LTS（覆盖 /usr/bin/node 18）：pi@1.6.1 要求 >=22.19.0
+# ① Node 22 LTS：直接装官方包，不再装 Debian 的 nodejs/npm（会被覆盖且白占空间）
 ARG NODE_VERSION=22.24.0
 RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.gz" \
       -o /tmp/node.tar.gz \
@@ -49,17 +51,32 @@ RUN curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py \
     && pip3 --version
 
 # 常用 python 库（pwn/rev 高频）
-RUN pip3 install --no-cache-dir --break-system-packages \
-      pwntools pycryptodome z3-solver requests
+# capstone<6：bookworm 的 binwalk 依赖 5.x API；capstone 6 把 CS_ARCH_ARM64 改名，会把 binwalk 弄坏
+RUN pip3 install --no-cache-dir --break-system-packages --retries 5 --timeout 60 \
+      pwntools pycryptodome z3-solver requests 'capstone<6'
 RUN python3 -c "import pwn, Crypto, z3, requests; print('py libs ok')"
 
 # 对齐比赛骨架版本（不要 latest）
 RUN npm i -g @earendil-works/pi-coding-agent@1.6.1 \
-    && npm i -g @chaitin-ai/agent-compose-runtime
+    && npm i -g @chaitin-ai/agent-compose-runtime \
+    && npm cache clean --force \
+    && rm -rf /root/.npm
 # 自检：pi 的入口第一行就 require('node:module').enableCompileCache（Node ≥22.1 才有）
 RUN node -e "const m=require('node:module'); if(typeof m.enableCompileCache!=='function'){console.error('node 缺少 enableCompileCache，pi 会崩'); process.exit(1)} console.log('node ok', process.version)" \
     && node -e "console.log('pi', require('/usr/local/lib/node_modules/@earendil-works/pi-coding-agent/package.json').version)" \
     && command -v pi
+
+# ffuf：Debian 未打包，构建期下静态二进制（运行期无外网）
+ARG FFUF_VERSION=2.1.0
+RUN curl -fsSL "https://github.com/ffuf/ffuf/releases/download/v${FFUF_VERSION}/ffuf_${FFUF_VERSION}_linux_amd64.tar.gz" \
+      -o /tmp/ffuf.tgz \
+    && tar -xzf /tmp/ffuf.tgz -C /usr/local/bin ffuf \
+    && chmod +x /usr/local/bin/ffuf \
+    && rm -f /tmp/ffuf.tgz
+
+# 工具链自检：缺一个就构建失败
+RUN command -v gcc g++ make qemu-i386 nmap sqlmap binwalk ffuf 7z sqlite3 openssl \
+    && python3 -c "import pwn, Crypto, z3, requests"
 
 # pi 在容器里不需要 Git Bash（Linux 原生），但保留 powershell 兜底无意义，故用默认工具
 
