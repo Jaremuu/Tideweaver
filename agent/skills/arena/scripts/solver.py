@@ -55,28 +55,80 @@ except Exception:  # noqa: BLE001
 PUBLIC = (os.environ.get("CYBER_ARENA_PUBLIC") or "https://cyber-arena.chaitin.cn").rstrip("/")
 WORKSPACE = Path(os.environ.get("ARENA_WORKSPACE") or "/workspace")
 
-EXIT_OK, EXIT_FAIL, EXIT_CONFLICT, EXIT_AUTH = 0, 1, 3, 2
+EXIT_OK, EXIT_FAIL, EXIT_AUTH, EXIT_CONFLICT, EXIT_ENDED = 0, 1, 2, 3, 4
+MAX_AUTH_RETRIES = 1
+MAX_429_RETRIES = 3
+
+
+class AuthError(Exception):
+    def __init__(self, payload: dict, code: int = EXIT_AUTH):
+        super().__init__(payload.get("error") or payload.get("detail") or "auth error")
+        self.payload = payload
+        self.code = code
 
 
 # ---------------------------------------------------------------- 认证与基址
 class Auth:
-    def __init__(self, base: str, header: str, value: str, mode: str):
+    def __init__(self, base: str, header: str, value: str, mode: str,
+                 arena_token: str = "", attempt_id: str = ""):
         self.base, self.header, self.value, self.mode = base, header, value, mode
+        self.arena_token, self.attempt_id = arena_token, attempt_id
+        self._secrets: list[str] = []
+        self._remember(value)
+        self._remember(arena_token)
+
+    def _remember(self, secret: str) -> None:
+        if not secret:
+            return
+        raw = secret.split(" ", 1)[1] if secret.startswith("Bearer ") else secret
+        for item in (secret, raw):
+            if item and item not in self._secrets:
+                self._secrets.append(item)
+
+    def can_refresh(self) -> bool:
+        return bool(self.arena_token and self.attempt_id)
+
+    def update_solver_token(self, new_token: str) -> None:
+        self.header = "Authorization"
+        self.value = f"Bearer {new_token}"
+        self.mode = "solver"
+        self._remember(self.value)
 
     def redact(self, text: str) -> str:
-        return text.replace(self.value, f"<{self.header}>") if self.value else text
+        for secret in sorted(self._secrets, key=len, reverse=True):
+            text = text.replace(secret, f"<{self.header}>")
+        return text
+
+
+def _parse_retry_after(raw_header: str) -> float | None:
+    val = (raw_header or "").strip()
+    if not val:
+        return None
+    try:
+        secs = float(val)
+        return secs if secs >= 0 else None
+    except ValueError:
+        return None
+
+
+def _http_ex(method: str, url: str, headers: dict, body: bytes | None = None,
+             timeout: int = 60) -> tuple[int, bytes, str, float | None]:
+    req = urllib.request.Request(url, data=body, method=method, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(), resp.headers.get("Content-Type", ""), None
+    except urllib.error.HTTPError as exc:
+        ctype = exc.headers.get("Content-Type", "") if exc.headers else ""
+        retry_after = _parse_retry_after(exc.headers.get("Retry-After", "")) if exc.headers else None
+        return exc.code, exc.read(), ctype, retry_after
+    except urllib.error.URLError as exc:
+        return 0, json.dumps({"error": f"网络不可达：{exc.reason}"}).encode(), "", None
 
 
 def _http(method: str, url: str, headers: dict, body: bytes | None = None,
           timeout: int = 60) -> tuple[int, bytes, str]:
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return resp.status, resp.read(), resp.headers.get("Content-Type", "")
-    except urllib.error.HTTPError as exc:
-        return exc.code, exc.read(), exc.headers.get("Content-Type", "") if exc.headers else ""
-    except urllib.error.URLError as exc:
-        return 0, json.dumps({"error": f"网络不可达：{exc.reason}"}).encode(), ""
+    status, data, ctype, _ = _http_ex(method, url, headers, body, timeout)
+    return status, data, ctype
 
 
 def exchange_solver_token(attempt_id: str, arena_token: str) -> str:
@@ -86,9 +138,14 @@ def exchange_solver_token(attempt_id: str, arena_token: str) -> str:
                "Content-Type": "application/json"}
     status, raw, _ = _http("POST", url, headers, b"{}", timeout=30)
     if status not in (200, 201):
-        raise SystemExit(json.dumps({"ok": False, "step": "solver-token", "status": status,
-                                     "detail": raw.decode("utf-8", "replace")[:500]}, ensure_ascii=False))
-    return json.loads(raw.decode())["token"]
+        detail = raw.decode("utf-8", "replace")[:500].replace(arena_token, "<ARENA_TOKEN>")
+        raise AuthError({"ok": False, "step": "solver-token", "status": status, "detail": detail}, EXIT_AUTH)
+    try:
+        tok = json.loads(raw.decode())["token"]
+    except Exception as exc:  # noqa: BLE001
+        raise AuthError({"ok": False, "step": "solver-token", "status": status,
+                         "detail": f"响应缺少 token：{exc}"}, EXIT_AUTH) from exc
+    return tok
 
 
 def resolve_auth() -> Auth:
@@ -101,31 +158,81 @@ def resolve_auth() -> Auth:
     if not base and arena and attempt:
         base = f"{PUBLIC}/openapi/v1"
     if not base:
-        raise SystemExit(json.dumps({"ok": False, "error": "CYBER_ARENA_BASE 未设置",
-                                     "hint": "hosted 由平台注入；本地请设 CYBER_ARENA_BASE=https://cyber-arena.chaitin.cn/openapi/v1"},
-                                    ensure_ascii=False))
+        raise AuthError({"ok": False, "error": "CYBER_ARENA_BASE 未设置",
+                         "hint": "hosted 由平台注入；本地请设 CYBER_ARENA_BASE=https://cyber-arena.chaitin.cn/openapi/v1"},
+                        EXIT_AUTH)
     if not solver and bench:
-        return Auth(base, "BENCHMARK_TOKEN", bench, "hosted")
+        return Auth(base, "BENCHMARK_TOKEN", bench, "hosted", arena, attempt)
     if not solver and arena and attempt:
         solver = exchange_solver_token(attempt, arena)
     if not solver:
-        raise SystemExit(json.dumps({"ok": False, "error": "没有可用凭据",
-                                     "hint": "设 BENCHMARK_TOKEN，或 ARENA_TOKEN+CYBER_ARENA_ATTEMPT_ID"},
-                                    ensure_ascii=False))
-    return Auth(base, "Authorization", f"Bearer {solver}", "solver")
+        raise AuthError({"ok": False, "error": "没有可用凭据",
+                         "hint": "设 BENCHMARK_TOKEN，或 ARENA_TOKEN+CYBER_ARENA_ATTEMPT_ID"},
+                        EXIT_AUTH)
+    return Auth(base, "Authorization", f"Bearer {solver}", "solver", arena, attempt)
+
+
+def _backoff_base() -> float:
+    try:
+        val = float(os.environ.get("SOLVER_BACKOFF_BASE", "1.0"))
+        return val if val >= 0 else 1.0
+    except ValueError:
+        return 1.0
+
+
+def _call_with_meta(auth: Auth, method: str, path: str, *, query: dict | None = None,
+                    body: dict | None = None, raw: bool = False,
+                    timeout: int = 60) -> tuple[int, bytes, str, float | None]:
+    url = f"{auth.base}{path}"
+    if query:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
+    payload = json.dumps(body).encode() if body is not None else None
+    auth_retries = 0
+    rate_retries = 0
+    base_wait = _backoff_base()
+
+    while True:
+        headers = {auth.header: auth.value, "Accept": "*/*" if raw else "application/json"}
+        if payload is not None:
+            headers["Content-Type"] = "application/json"
+        status, data, ctype, retry_after = _http_ex(method, url, headers, payload, timeout)
+
+        if status == 401 and auth.can_refresh() and auth_retries < MAX_AUTH_RETRIES:
+            auth_retries += 1
+            log({"act": "auth_refresh", "path": path, "status": 401, "attempt": auth_retries})
+            try:
+                new_tok = exchange_solver_token(auth.attempt_id, auth.arena_token)
+            except AuthError as exc:
+                log({"act": "auth_refresh_fail", "path": path, "status": exc.payload.get("status")})
+                return 401, json.dumps({"error": exc.payload.get("detail") or "重换 solver token 失败"}).encode(), "application/json", None
+            auth.update_solver_token(new_tok)
+            continue
+
+        if status == 429:
+            if rate_retries < MAX_429_RETRIES:
+                wait_s = retry_after if retry_after is not None else base_wait * (2 ** rate_retries)
+                rate_retries += 1
+                log({"act": "rate_limit", "path": path, "status": 429,
+                     "retry": rate_retries, "wait_s": wait_s})
+                print(f"[solver] 429 rate limited on {path} (retry {rate_retries}/{MAX_429_RETRIES}, wait {wait_s:.2f}s)",
+                      file=sys.stderr)
+                if wait_s > 0:
+                    time.sleep(wait_s)
+                continue
+            final_retry_after = retry_after if retry_after is not None else base_wait * (2 ** MAX_429_RETRIES)
+            log({"act": "rate_limit_exhausted", "path": path, "status": 429,
+                 "retries": rate_retries, "retry_after_s": final_retry_after})
+            print(f"[solver] 429 rate limit exhausted on {path} after {rate_retries} retries",
+                  file=sys.stderr)
+            return status, data, ctype, final_retry_after
+
+        return status, data, ctype, retry_after
 
 
 def call(auth: Auth, method: str, path: str, *, query: dict | None = None,
          body: dict | None = None, raw: bool = False, timeout: int = 60):
-    url = f"{auth.base}{path}"
-    if query:
-        url += "?" + urllib.parse.urlencode({k: v for k, v in query.items() if v is not None})
-    headers = {auth.header: auth.value, "Accept": "*/*" if raw else "application/json"}
-    payload = None
-    if body is not None:
-        payload = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    status, data, ctype = _http(method, url, headers, payload, timeout)
+    status, data, ctype, _ = _call_with_meta(auth, method, path, query=query, body=body,
+                                             raw=raw, timeout=timeout)
     return status, data, ctype
 
 
@@ -160,7 +267,10 @@ def load_state() -> dict:
 def save_state(st: dict) -> None:
     try:
         WORKSPACE.mkdir(parents=True, exist_ok=True)
-        (WORKSPACE / "state.json").write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+        target = WORKSPACE / "state.json"
+        tmp = WORKSPACE / f".state.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, target)
     except Exception:  # noqa: BLE001
         pass
 
@@ -177,6 +287,64 @@ def reason_of(raw: bytes) -> str:
     return ""
 
 
+def _is_attempt_ended(reason: str) -> bool:
+    low = reason.lower()
+    return ("attempt" in low and any(k in low for k in ("ended", "finished", "closed", "expired", "not running"))) or "attempt_ended" in low
+
+
+def _http_error(auth: Auth, status: int, raw: bytes, retry_after: float | None = None,
+                extra: dict | None = None) -> int:
+    detail = reason_of(raw)
+    payload: dict = {"ok": False, "status": status, "detail": detail}
+    if extra:
+        payload.update(extra)
+    if status == 401:
+        payload.setdefault("hint", "token 缺失或已过期（重换后仍失败），请检查凭据或 attempt 状态")
+        return emit(payload, EXIT_AUTH, auth)
+    if status == 429:
+        if retry_after is not None:
+            payload["retry_after_s"] = round(retry_after, 3)
+        payload.setdefault("hint", "触发平台限流，已按指数退避重试 3 次仍失败，请稍后再试")
+        return emit(payload, EXIT_FAIL, auth)
+    if status == 409:
+        if _is_attempt_ended(detail):
+            payload.setdefault("hint", "attempt 已结束：停止一切提交")
+            return emit(payload, EXIT_ENDED, auth)
+        return emit(payload, EXIT_CONFLICT, auth)
+    return emit(payload, EXIT_FAIL, auth)
+
+
+def _safe_artifact_path(out_dir: Path, rel_path: str) -> Path | None:
+    norm = rel_path.replace("\\", "/").strip()
+    if not norm or norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":"):
+        return None
+    parts = [p for p in norm.split("/") if p not in ("", ".")]
+    if not parts or any(p == ".." for p in parts):
+        return None
+    base = out_dir.resolve()
+    target = (base.joinpath(*parts)).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return None
+    return target
+
+
+def _write_bytes_idempotent(target: Path, data: bytes) -> bool:
+    """幂等写附件：内容一致则跳过写入；否则原子替换。返回是否实际写入。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        try:
+            if target.stat().st_size == len(data) and target.read_bytes() == data:
+                return False
+        except OSError:
+            pass
+    tmp = target.parent / f".{target.name}.{os.getpid()}.tmp"
+    tmp.write_bytes(data)
+    os.replace(tmp, target)
+    return True
+
+
 # ---------------------------------------------------------------- 子命令
 def cmd_token(auth: Auth, _: list[str]) -> int:
     raw_value = auth.value.split(" ", 1)[1] if auth.value.startswith("Bearer ") else auth.value
@@ -185,9 +353,9 @@ def cmd_token(auth: Auth, _: list[str]) -> int:
 
 
 def cmd_list(auth: Auth, _: list[str]) -> int:
-    status, raw, _ = call(auth, "GET", "/challenges")
+    status, raw, _, retry_after = _call_with_meta(auth, "GET", "/challenges")
     if status != 200:
-        return emit({"ok": False, "status": status, "detail": reason_of(raw)}, EXIT_FAIL, auth)
+        return _http_error(auth, status, raw, retry_after)
     items = json.loads(raw.decode())
     brief = [{"unique_code": it.get("unique_code"), "title": it.get("title"),
               "points": it.get("points"), "data_plane": it.get("data_plane"),
@@ -208,28 +376,38 @@ def cmd_list(auth: Auth, _: list[str]) -> int:
                  "note": "题面已落盘到 <workspace>/<unique_code>/challenge.md"}, EXIT_OK, auth)
 
 
+def _opt_value(args: list[str], flag: str) -> str | None:
+    if flag not in args:
+        return None
+    idx = args.index(flag)
+    return args[idx + 1] if idx + 1 < len(args) else None
+
+
 def cmd_files(auth: Auth, args: list[str]) -> int:
     if not args:
         return emit({"ok": False, "error": "用法：files <unique_code> [--path P] [--out DIR] [--all]"}, EXIT_FAIL, auth)
     uc = args[0]
-    out_dir = Path(args[args.index("--out") + 1]) if "--out" in args else WORKSPACE / uc / "artifacts"
-    want_path = args[args.index("--path") + 1] if "--path" in args else None
+    out_opt = _opt_value(args, "--out")
+    out_dir = Path(out_opt) if out_opt else WORKSPACE / uc / "artifacts"
+    want_path = _opt_value(args, "--path")
     want_all = "--all" in args
 
     if want_path:
-        status, data, ctype = call(auth, "GET", "/challenges/files",
-                                   query={"unique_code": uc, "path": want_path}, raw=True)
+        target = _safe_artifact_path(out_dir, want_path)
+        if target is None:
+            return emit({"ok": False, "error": f"非法附件路径（禁止绝对路径或 ..）：{want_path}"}, EXIT_FAIL, auth)
+        status, data, ctype, retry_after = _call_with_meta(auth, "GET", "/challenges/files",
+                                                           query={"unique_code": uc, "path": want_path}, raw=True)
         if status != 200:
-            return emit({"ok": False, "status": status, "detail": reason_of(data)}, EXIT_FAIL, auth)
-        out_dir.mkdir(parents=True, exist_ok=True)
-        target = out_dir / Path(want_path).name
-        target.write_bytes(data)
-        log({"act": "file", "uc": uc, "path": str(target), "bytes": len(data)})
-        return emit({"ok": True, "saved": str(target), "bytes": len(data), "content_type": ctype}, EXIT_OK, auth)
+            return _http_error(auth, status, data, retry_after)
+        written = _write_bytes_idempotent(target, data)
+        log({"act": "file", "uc": uc, "path": str(target), "bytes": len(data), "unchanged": not written})
+        return emit({"ok": True, "saved": str(target), "bytes": len(data),
+                     "content_type": ctype, "unchanged": not written}, EXIT_OK, auth)
 
-    status, raw, _ = call(auth, "GET", "/challenges/files", query={"unique_code": uc})
+    status, raw, _, retry_after = _call_with_meta(auth, "GET", "/challenges/files", query={"unique_code": uc})
     if status != 200:
-        return emit({"ok": False, "status": status, "detail": reason_of(raw)}, EXIT_FAIL, auth)
+        return _http_error(auth, status, raw, retry_after)
     listing = json.loads(raw.decode())
     entries = listing.get("entries") or []
 
@@ -242,15 +420,20 @@ def cmd_files(auth: Auth, args: list[str]) -> int:
     for e in entries:
         if e.get("type") != "file":
             continue
-        st2, data2, ctype2 = call(auth, "GET", "/challenges/files",
-                                  query={"unique_code": uc, "path": e["path"]}, raw=True)
-        if st2 != 200:
-            saved.append({"path": e["path"], "error": st2})
+        epath = str(e.get("path") or "")
+        target = _safe_artifact_path(out_dir, epath)
+        if target is None:
+            saved.append({"path": epath, "error": "invalid_path"})
             continue
-        out_dir.mkdir(parents=True, exist_ok=True)
-        target = out_dir / Path(e["path"]).name
-        target.write_bytes(data2)
-        saved.append({"path": str(target), "bytes": len(data2), "content_type": ctype2})
+        st2, data2, ctype2, ra2 = _call_with_meta(auth, "GET", "/challenges/files",
+                                                  query={"unique_code": uc, "path": epath}, raw=True)
+        if st2 in (401, 429):
+            return _http_error(auth, st2, data2, ra2)
+        if st2 != 200:
+            saved.append({"path": epath, "error": st2})
+            continue
+        written = _write_bytes_idempotent(target, data2)
+        saved.append({"path": str(target), "bytes": len(data2), "content_type": ctype2, "unchanged": not written})
     log({"act": "files_all", "uc": uc, "count": len(saved)})
     return emit({"ok": True, "unique_code": uc, "saved": saved}, EXIT_OK, auth)
 
@@ -260,52 +443,92 @@ def _env_action(action: str):
         if not args:
             return emit({"ok": False, "error": "需要 unique_code（不带会关掉整场）"}, EXIT_FAIL, auth)
         uc = args[0]
-        status, raw, _ = call(auth, "POST", f"/challenges/{action}", query={"unique_code": uc})
+        status, raw, _, retry_after = _call_with_meta(auth, "POST", f"/challenges/{action}", query={"unique_code": uc})
         log({"act": action, "uc": uc, "status": status})
         if status == 409:
             reason = reason_of(raw)
+            if _is_attempt_ended(reason):
+                return emit({"ok": False, "status": 409, "reason": reason,
+                             "hint": "attempt 已结束：停止一切提交"}, EXIT_ENDED, auth)
             low = reason.lower()
             hint = ("环境额度满（上限 3）：先 close 一个再 start" if "environment" in low
                     else "attempt 已结束或状态冲突：先跑 list 确认")
             return emit({"ok": False, "status": 409, "reason": reason, "hint": hint}, EXIT_CONFLICT, auth)
         if status not in (200, 201, 204):
-            return emit({"ok": False, "status": status, "detail": reason_of(raw)}, EXIT_FAIL, auth)
+            return _http_error(auth, status, raw, retry_after)
         return emit({"ok": True, "status": status, "unique_code": uc, "action": action}, EXIT_OK, auth)
     return run
 
 
+def _already_submitted(st: dict, uc: str, flag_id: str | None = None) -> bool:
+    flags_map = st.get("flags")
+    if isinstance(flags_map, dict) and uc in flags_map:
+        if uc in (st.get("solved") or []):
+            return True
+        if flag_id and flag_id in (flags_map.get(uc) or []):
+            return True
+        return False
+    return uc in (st.get("submitted") or [])
+
+
 def cmd_submit(auth: Auth, args: list[str]) -> int:
     if len(args) < 2:
-        return emit({"ok": False, "error": "用法：submit <unique_code> <flag>"}, EXIT_FAIL, auth)
+        return emit({"ok": False, "error": "用法：submit <unique_code> <flag> [--flag-id ID]"}, EXIT_FAIL, auth)
     uc, flag = args[0], args[1]
+    want_flag_id = args[args.index("--flag-id") + 1] if "--flag-id" in args and args.index("--flag-id") + 1 < len(args) else None
     st = load_state()
-    if uc in (st.get("submitted") or []):
+    if _already_submitted(st, uc, want_flag_id):
         return emit({"ok": True, "skipped": "已提交过（state.json），不重复消耗", "unique_code": uc}, EXIT_OK, auth)
 
-    status, raw, _ = call(auth, "POST", "/challenges/submit", body={"unique_code": uc, "flag": flag})
+    status, raw, _, retry_after = _call_with_meta(auth, "POST", "/challenges/submit",
+                                                  body={"unique_code": uc, "flag": flag})
     if status == 409:
-        return emit({"ok": False, "status": 409, "detail": reason_of(raw),
+        detail = reason_of(raw)
+        if _is_attempt_ended(detail):
+            return emit({"ok": False, "status": 409, "detail": detail,
+                         "hint": "attempt 已结束：停止一切提交"}, EXIT_ENDED, auth)
+        return emit({"ok": False, "status": 409, "detail": detail,
                      "hint": "常见原因：还没 start 这道题。先 start 再 submit"}, EXIT_CONFLICT, auth)
     if status == 422:
         return emit({"ok": False, "status": 422, "detail": reason_of(raw),
                      "hint": "body 必须是 JSON {unique_code, flag}；表单编码会被拒"}, EXIT_FAIL, auth)
     if status != 200:
-        return emit({"ok": False, "status": status, "detail": reason_of(raw)}, EXIT_FAIL, auth)
+        return _http_error(auth, status, raw, retry_after)
 
     data = json.loads(raw.decode())
     verdict = str(data.get("verdict") or "").lower()
     if data.get("correct") is True or verdict in ("accepted", "correct"):
-        st.setdefault("solved", [])
-        st.setdefault("submitted", [])
-        for bucket in ("solved", "submitted"):
-            if uc not in st[bucket]:
-                st[bucket].append(uc)
-        st["current"] = None
+        flag_id = str(data.get("flag_id") or want_flag_id or "default")
+        total_flags = data.get("total_flag_count")
+        correct_flags = data.get("correct_flag_count")
+        completed = data.get("is_completed")
+        if completed is None:
+            completed = not (isinstance(total_flags, int) and total_flags > 1
+                             and isinstance(correct_flags, int) and correct_flags < total_flags)
+
+        flags_map = st.setdefault("flags", {})
+        if not isinstance(flags_map, dict):
+            flags_map = {}
+            st["flags"] = flags_map
+        uc_flags = flags_map.setdefault(uc, [])
+        if flag_id not in uc_flags:
+            uc_flags.append(flag_id)
+
+        if completed:
+            st.setdefault("solved", [])
+            st.setdefault("submitted", [])
+            for bucket in ("solved", "submitted"):
+                if uc not in st[bucket]:
+                    st[bucket].append(uc)
+            st["current"] = None
         save_state(st)
-        log({"act": "submit", "uc": uc, "verdict": "accepted", "awarded": data.get("awarded")})
+        log({"act": "submit", "uc": uc, "verdict": "accepted", "flag_id": flag_id,
+             "completed": bool(completed), "awarded": data.get("awarded")})
+        note = "该题环境已被平台自动释放" if completed else f"已记录 flag ({flag_id})，该题尚有未完成 flag"
         return emit({"ok": True, "verdict": "accepted", "awarded": data.get("awarded"),
                      "cumulative_score": data.get("cumulative_score"),
-                     "note": "该题环境已被平台自动释放", "raw": data}, EXIT_OK, auth)
+                     "flag_id": flag_id, "is_completed": bool(completed),
+                     "note": note, "raw": data}, EXIT_OK, auth)
 
     log({"act": "submit", "uc": uc, "verdict": verdict or "rejected"})
     return emit({"ok": False, "verdict": verdict or "rejected", "message": data.get("message"),
@@ -314,11 +537,11 @@ def cmd_submit(auth: Auth, args: list[str]) -> int:
 
 
 def cmd_finish(auth: Auth, _: list[str]) -> int:
-    status, raw, _ = call(auth, "POST", "/challenges/finish")
+    status, raw, _, retry_after = _call_with_meta(auth, "POST", "/challenges/finish")
     log({"act": "finish", "status": status})
-    return emit({"ok": status in (200, 201, 204), "status": status,
-                 "detail": reason_of(raw) if status not in (200, 201, 204) else ""},
-                EXIT_OK if status in (200, 201, 204) else EXIT_FAIL, auth)
+    if status in (200, 201, 204):
+        return emit({"ok": True, "status": status, "detail": ""}, EXIT_OK, auth)
+    return _http_error(auth, status, raw, retry_after)
 
 
 COMMANDS = {
@@ -335,11 +558,14 @@ COMMANDS = {
 def main(argv: list[str]) -> int:
     if not argv or argv[0] not in COMMANDS:
         return emit({"ok": False, "error": "未知子命令", "commands": sorted(COMMANDS)}, EXIT_FAIL)
-    auth = resolve_auth()
     try:
+        auth = resolve_auth()
         return COMMANDS[argv[0]](auth, argv[1:])
-    except SystemExit as exc:  # exchange 失败时已打印 JSON
-        return int(getattr(exc, "code", EXIT_FAIL) or EXIT_FAIL)
+    except AuthError as exc:
+        return emit(exc.payload, exc.code)
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else EXIT_FAIL
+        return code
 
 
 if __name__ == "__main__":
